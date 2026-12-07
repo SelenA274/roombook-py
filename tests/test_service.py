@@ -53,6 +53,15 @@ def test_free_slots_skip_taken_time(service):
     assert "13:00" in starts
 
 
+def test_back_to_back_booking_is_allowed(service):
+    # Issue #1: booking right after a previous booking must succeed, and show as free.
+    service.create_booking("R101", "s1", at(SUNDAY, "10:00"), at(SUNDAY, "11:00"))
+    starts = {s.strftime("%H:%M") for s, _ in service.free_slots("R101", date.fromisoformat(SUNDAY), 60)}
+    assert "11:00" in starts
+    assert "09:00" in starts
+    service.create_booking("R101", "s2", at(SUNDAY, "11:00"), at(SUNDAY, "12:00"))
+
+
 def test_free_slots_saturday_closed(service):
     assert service.free_slots("R101", date.fromisoformat(SATURDAY), 60) == []
 

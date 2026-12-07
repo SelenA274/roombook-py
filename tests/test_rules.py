@@ -19,6 +19,12 @@ def test_overlaps_with_gap_is_false():
     assert not overlaps(at(SUNDAY, "10:00"), at(SUNDAY, "11:00"), at(SUNDAY, "11:30"), at(SUNDAY, "12:00"))
 
 
+def test_overlaps_back_to_back_is_false():
+    # Spec 0000 R3: 10:00-11:00 and 11:00-12:00 do not overlap (issue #1).
+    assert not overlaps(at(SUNDAY, "10:00"), at(SUNDAY, "11:00"), at(SUNDAY, "11:00"), at(SUNDAY, "12:00"))
+    assert not overlaps(at(SUNDAY, "11:00"), at(SUNDAY, "12:00"), at(SUNDAY, "10:00"), at(SUNDAY, "11:00"))
+
+
 def test_overlaps_containment():
     assert overlaps(at(SUNDAY, "09:00"), at(SUNDAY, "12:00"), at(SUNDAY, "10:00"), at(SUNDAY, "10:30"))
 
