@@ -87,3 +87,24 @@ def test_cli_book_and_list(tmp_path, rooms, capsys):
     assert code == 0
     cli.main(["--data", data, "list", "--room", "R101", "--day", SUNDAY])
     assert "10:00-11:00" in capsys.readouterr().out
+
+
+def test_cli_back_to_back_booking_is_allowed(tmp_path, rooms, capsys):
+    # Issue #1 / spec 0000 R3: booking that starts exactly when the previous one ends is allowed,
+    # end to end through the CLI and the JSON store (the path from the issue's repro).
+    (tmp_path / "rooms.json").write_text(
+        json.dumps([r.__dict__ for r in rooms], ensure_ascii=False), encoding="utf-8"
+    )
+    data = str(tmp_path)
+    assert cli.main(["--data", data, "book", "--room", "R101", "--student", "s1",
+                     "--start", f"{SUNDAY}T10:00", "--end", f"{SUNDAY}T11:00"]) == 0
+    capsys.readouterr()
+
+    cli.main(["--data", data, "free", "--room", "R101", "--day", SUNDAY])
+    assert "11:00-12:00" in capsys.readouterr().out.splitlines()
+
+    code = cli.main(["--data", data, "book", "--room", "R101", "--student", "s2",
+                     "--start", f"{SUNDAY}T11:00", "--end", f"{SUNDAY}T12:00"])
+    err = capsys.readouterr().err
+    assert code == 0, err
+    assert "OVERLAP" not in err
