@@ -7,10 +7,13 @@ PEAK_HOURS = (9 * 60, 13 * 60)    # the hours that simple bots try first (09:00,
 DAY_HOURS = (13 * 60, 18 * 60)    # afternoon players, and the middle of a free window
 PRICE_PER_RISK = 0.045            # share of a need's value per point of risk, for one need per day
 BLOCK_START_RISK = 3              # the broker and "first free slot" bots start where a block starts
+STATUS_KEYS = ("agent", "balance", "open_bids_credits", "needs", "bookings")
 OPEN_DAY = 0.5                    # more than half of all room time is still free: nobody has to fight
 
 
 def play(game, phase):
+    """In a live match every call goes over the network: a reply can be an error, like NO_CONNECTION.
+    The bot checks each reply with usable() and stops the turn quietly when one is missing."""
     if phase == "bids":
         bid_for_today(game)
     elif phase == "trading":
@@ -21,7 +24,9 @@ def play(game, phase):
 def bid_for_today(game):
     market = game.see_market()
     status = game.my_status()
-    rules = game.rules()
+    rules = usable(game.rules()) or {}
+    if not usable(market, "round", "date", "day", "rooms") or not usable(status, *STATUS_KEYS):
+        return
     today = market["round"] - 1
 
     todays = sorted((n for n in status["needs"] if n["day"] == today), key=lambda n: -n["value"])
@@ -44,7 +49,9 @@ def bid_for_today(game):
         if not slots:
             continue
         risk, room, start = slots[0]
-        status = game.my_status()
+        status = usable(game.my_status(), *STATUS_KEYS)
+        if not status:
+            return
         value_left = later_value + sum(n["value"] for n in todays[i:])
         credits = choose_credits(need, status, rules, risk, value_left, open_day)
         if bid(game, status, room, start, need["minutes"], credits, placed) and risk > 0:
@@ -59,7 +66,17 @@ def bid_for_today(game):
         slots = ranked_slots(need, market["rooms"], avoid, obvious, placed, status["agent"])
         if slots:
             _, room, start = slots[0]
-            bid(game, game.my_status(), room, start, need["minutes"], 1, placed)
+            status = usable(game.my_status(), *STATUS_KEYS)
+            if not status:
+                return
+            bid(game, status, room, start, need["minutes"], 1, placed)
+
+
+def usable(reply, *keys):
+    """The reply if it is a dict with all these keys, else None (an error, or a broken connection)."""
+    if isinstance(reply, dict) and reply.get("ok", True) and all(k in reply for k in keys):
+        return reply
+    return None
 
 
 def free_share(market):
@@ -224,7 +241,9 @@ def from_minutes(total):
 def evaluate_offers(game):
     status = game.my_status()
     market = game.see_market()
-    rules = game.rules()
+    rules = usable(game.rules()) or {}
+    if not usable(market, "round", "date", "rooms") or not usable(status, *STATUS_KEYS):
+        return
 
     rooms = {room["room_id"]: room for room in market["rooms"]}
 
@@ -300,7 +319,9 @@ def evaluate_offers(game):
             result = game.accept_trade(offer["id"])
             if result.get("ok"):
                 # Update our local view before evaluating another offer.
-                status = game.my_status()
+                status = usable(game.my_status(), *STATUS_KEYS)
+                if not status:
+                    return
                 current_bookings = list(status["bookings"])
                 current_points = covered_points(
                     status["needs"], current_bookings, rooms, rules, market
