@@ -102,7 +102,8 @@ def find_available_rooms(
     minutes: int = 60,
     needs_screen: bool = False
 ) -> list[dict]:
-    """Find library rooms available at a specific date and start time, filtered by minimum capacity and screen requirement."""
+    """Find available library rooms for a date and time,
+    filtered by capacity and screen requirement."""
 
     target_day = date.fromisoformat(day)
     available = []
