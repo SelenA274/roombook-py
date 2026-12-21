@@ -1,10 +1,12 @@
 """My arena bot: quiet slots, cheap bids, a guard on every bid, and rule-aware trading."""
 
 DAILY_LIMIT = 2                   # roombook R4: at most two bookings per day
+MIN_MINUTES, MAX_MINUTES = 30, 180  # roombook R2: the length of one booking
 FOLLOW_MINUTES = 180              # a player who copies my last start can book up to 3 hours from it
 PEAK_HOURS = (9 * 60, 13 * 60)    # the hours that simple bots try first (09:00, 10:00, 11:00, 12:00)
 DAY_HOURS = (13 * 60, 18 * 60)    # afternoon players, and the middle of a free window
-PRICE_PER_RISK = 0.045              # share of a need's value per point of risk, for one need per day
+PRICE_PER_RISK = 0.045            # share of a need's value per point of risk, for one need per day
+BLOCK_START_RISK = 3              # the broker and "first free slot" bots start where a block starts
 OPEN_DAY = 0.5                    # more than half of all room time is still free: nobody has to fight
 
 
@@ -80,7 +82,7 @@ def ranked_slots(need, rooms, avoid, obvious, placed, me=""):
             slot = (room["room_id"], to_minutes(start), to_minutes(start) + need["minutes"])
             if any(same_room_overlap(slot, other) for other in placed):
                 continue
-            risk = slot_risk(slot, room, avoid, obvious, edge_gap) + 3 * at_block_start
+            risk = slot_risk(slot, room, avoid, obvious, edge_gap) + BLOCK_START_RISK * at_block_start
             personal = (seed + sum(map(ord, room["room_id"])) + slot[1] // 30) % 3
             slots.append((risk, personal, room["capacity"], slot[1], room["room_id"], room, start))
     slots.sort(key=lambda s: s[:5])
@@ -130,7 +132,7 @@ def obvious_rooms(rooms):
 def edge_starts(room, minutes):
     """Starts at the two edges of each free block: others aim for round hours or the middle.
     Returns (start, gap, at_block_start): gap is how many free minutes the block has beyond the need.
-    The first free slot of a block is what a simple bot takes, so it counts as 1 risk more."""
+    at_block_start is 1 for the first free slot of a block: what a "first free slot" bot takes."""
     free = sorted(to_minutes(s) for s in room["free_30min_starts"])
     blocks, block = [], []
     for start in free:
@@ -190,6 +192,8 @@ def guard_bid(status, room, start, minutes, credits, placed):
     """My own guardrail: a bid that the arena would reject is never sent (each one costs a point)."""
     if not isinstance(credits, int) or credits < 1:
         return False
+    if not (MIN_MINUTES <= minutes <= MAX_MINUTES) or minutes % 30:   # R2: 30 minutes to 3 hours, on slots
+        return False
     if credits > status["balance"] - status["open_bids_credits"]:
         return False
     if not is_free(room, start, minutes):
@@ -248,9 +252,8 @@ def evaluate_offers(game):
         get_ids = offer.get("get", [])
         credits = offer.get("credits", 0)
 
-        # Never accept an offer that gives us no booking.
-        if not give_ids:
-            continue
+        # An offer that gives me no booking is a buyer: someone pays for one of mine. It is judged like
+        # every other offer below: I sell only a booking that is worth less to me than what I get.
 
         # Respect the current trading rules.
         trade_rule = rules.get("trades", "both")
