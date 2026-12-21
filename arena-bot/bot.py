@@ -1,5 +1,11 @@
+"""My arena bot: quiet slots, cheap bids, a guard on every bid, and rule-aware trading."""
 
-"""My arena bot. Step 2: bidding and rule-aware trading."""
+DAILY_LIMIT = 2                   # roombook R4: at most two bookings per day
+FOLLOW_MINUTES = 180              # a player who copies my last start can book up to 3 hours from it
+PEAK_HOURS = (9 * 60, 13 * 60)    # the hours that simple bots try first (09:00, 10:00, 11:00, 12:00)
+DAY_HOURS = (13 * 60, 18 * 60)    # afternoon players, and the middle of a free window
+PRICE_PER_RISK = 0.045              # share of a need's value per point of risk, for one need per day
+OPEN_DAY = 0.5                    # more than half of all room time is still free: nobody has to fight
 
 
 def play(game, phase):
@@ -9,38 +15,208 @@ def play(game, phase):
         evaluate_offers(game)
 
 
+# ---------------------------------------------------------------- bidding
 def bid_for_today(game):
     market = game.see_market()
     status = game.my_status()
-    today = market["round"] - 1
     rules = game.rules()
+    today = market["round"] - 1
 
-    for need in status["needs"]:
-        if need["day"] != today:
+    todays = sorted((n for n in status["needs"] if n["day"] == today), key=lambda n: -n["value"])
+    held_today = [b for b in status["bookings"] if b["start"][:10] == market["date"]]
+    room_for = max(0, DAILY_LIMIT - len(held_today))
+    if not todays or not room_for:
+        return
+
+    avoid = times_to_avoid(market, status, rules)
+    open_day = free_share(market) > OPEN_DAY
+    obvious = obvious_rooms(market["rooms"])
+    later_value = sum(n["value"] for n in status["needs"] if n["day"] > today)
+
+    placed = []                   # my bids of this phase: the market does not show them
+    risky = set()                 # needs whose main bid may lose
+
+    # 1. The main bid for the most valuable needs that the daily limit allows.
+    for i, need in enumerate(todays[:room_for]):
+        slots = ranked_slots(need, market["rooms"], avoid, obvious, placed, status["agent"])
+        if not slots:
             continue
-
+        risk, room, start = slots[0]
         status = game.my_status()
-        room = choose_room(need, market["rooms"])
-        if room is None:
+        value_left = later_value + sum(n["value"] for n in todays[i:])
+        credits = choose_credits(need, status, rules, risk, value_left, open_day)
+        if bid(game, status, room, start, need["minutes"], credits, placed) and risk > 0:
+            risky.add(need["id"])
+
+    # 2. A 1-credit fallback in another slot, for a main bid that may lose and for needs beyond the limit.
+    #    Clearing takes my higher bids first, so when both main bids win, the limit (R4) stops the fallbacks
+    #    and they cost nothing. A fallback only costs a credit when it wins next to a main bid that won too.
+    for i, need in enumerate(todays):
+        if i < room_for and need["id"] not in risky:
             continue
+        slots = ranked_slots(need, market["rooms"], avoid, obvious, placed, status["agent"])
+        if slots:
+            _, room, start = slots[0]
+            bid(game, game.my_status(), room, start, need["minutes"], 1, placed)
 
-        previous_starts = set()
 
-        if status["bookings"]:
-          previous_starts.add(status["bookings"][-1]["start"][11:16])
+def free_share(market):
+    """How much of today's room time is still free (1.0 = an empty library)."""
+    close = 14 * 60 if market["day"] == "Friday" else 22 * 60
+    total = len(market["rooms"]) * (close - 8 * 60) // 30
+    free = sum(len(room["free_30min_starts"]) for room in market["rooms"])
+    return free / total if total else 0
 
-        start = choose_start(need, room, previous_starts)
-        if start is None:
+
+def ranked_slots(need, rooms, avoid, obvious, placed, me=""):
+    """Every edge slot that fits the need and none of my bids, the quietest first: (risk, room, start).
+    Between equally quiet slots my own name decides, so copies of this bot do not all pick the same one."""
+    seed = sum(map(ord, me))
+    slots = []
+    for room in rooms:
+        if not fits(need, room):
             continue
+        for start, edge_gap, at_block_start in edge_starts(room, need["minutes"]):
+            slot = (room["room_id"], to_minutes(start), to_minutes(start) + need["minutes"])
+            if any(same_room_overlap(slot, other) for other in placed):
+                continue
+            risk = slot_risk(slot, room, avoid, obvious, edge_gap) + 3 * at_block_start
+            personal = (seed + sum(map(ord, room["room_id"])) + slot[1] // 30) % 3
+            slots.append((risk, personal, room["capacity"], slot[1], room["room_id"], room, start))
+    slots.sort(key=lambda s: s[:5])
+    return [(s[0], s[5], s[6]) for s in slots]
 
-        credits = choose_credits(need, status, rules)
-        if credits < 1:
+
+def bid(game, status, room, start, minutes, credits, placed):
+    """Place one bid, but only if my guard says the arena would accept it."""
+    if not guard_bid(status, room, start, minutes, credits, placed):
+        return False
+    end = add_minutes(start, minutes)
+    if not game.place_bid(room["room_id"], start, end, credits).get("ok"):
+        return False
+    placed.append((room["room_id"], to_minutes(start), to_minutes(start) + minutes))
+    return True
+
+
+def times_to_avoid(market, status, rules):
+    """Time windows where other players will probably bid today, as (room_id or None, start, end, weight).
+
+    - Players who copy me: winning bids are public, also mine. They go to my last start, in any room.
+    - Players repeat themselves: yesterday's winners will often bid the same room and hour again.
+    With sealed bids (T3) nobody sees where I won, so nobody can copy me.
+    """
+    avoid = []
+    if status["bookings"] and rules.get("bid_visibility") != "sealed":
+        start = to_minutes(status["bookings"][-1]["start"][11:16])
+        avoid.append((None, start, start + FOLLOW_MINUTES, 12))
+    me = status["agent"]
+    for win in market.get("last_winning_bids") or []:
+        if win.get("agent") == me or "start" not in win or "end" not in win:
             continue
+        start, end = to_minutes(win["start"][11:16]), to_minutes(win["end"][11:16])
+        avoid.append((win.get("room_id"), start, end, 4))
+        avoid.append((None, start, end, 1))
+    return avoid
 
-        end = add_minutes(start, need["minutes"])
-        game.place_bid(room["room_id"], start, end, credits)
+
+def obvious_rooms(rooms):
+    """The room a simple bot takes: the first room in the list for each capacity (min() keeps the first)."""
+    first = {}
+    for room in rooms:
+        first.setdefault(room["capacity"], room["room_id"])
+    return set(first.values())
 
 
+def edge_starts(room, minutes):
+    """Starts at the two edges of each free block: others aim for round hours or the middle.
+    Returns (start, gap, at_block_start): gap is how many free minutes the block has beyond the need.
+    The first free slot of a block is what a simple bot takes, so it counts as 1 risk more."""
+    free = sorted(to_minutes(s) for s in room["free_30min_starts"])
+    blocks, block = [], []
+    for start in free:
+        if block and start != block[-1] + 30:
+            blocks.append(block)
+            block = []
+        block.append(start)
+    if block:
+        blocks.append(block)
+    result = []
+    for block in blocks:
+        first, end = block[0], block[-1] + 30
+        if end - first < minutes:
+            continue
+        gap = end - first - minutes
+        result.append((from_minutes(end - minutes), gap, 0))
+        if end - minutes != first:
+            result.append((from_minutes(first), gap, 1))
+    return result
+
+
+def slot_risk(slot, room, avoid, obvious, edge_gap):
+    """How likely another player bids on this slot. 0 is quiet."""
+    room_id, start, end = slot
+    risk = 0
+    risk += 2 * overlap(start, end, *PEAK_HOURS) // 30
+    risk += overlap(start, end, *DAY_HOURS) // 30
+    for other_room, a, b, weight in avoid:
+        if (other_room is None or other_room == room_id) and overlap(start, end, a, b):
+            risk += weight
+    if room_id in obvious:
+        risk += 2
+    if edge_gap < 60:             # a small free block: everybody who wants this room lands on me
+        risk += 2
+    return risk
+
+
+def choose_credits(need, status, rules, risk=0, value_left=None, open_day=False):
+    """Cheap when the slot is quiet, more when it is risky. A credit I keep is worth points (T6).
+    On an open day a quiet slot gets 1 credit; on a busy day at least 2, so a 1-credit bid cannot take it."""
+    available = status["balance"] - status["open_bids_credits"]
+    if available < 1:
+        return 0
+    credit_value = (rules or {}).get("leftover_credit_value", 0.25)
+    # Fewer days (T9) or more needs: every player needs more rooms each day, so a slot sees more fights.
+    needs_per_day = (rules or {}).get("needs_per_agent", 4) / max(1, (rules or {}).get("rounds", 6))
+    share = min(0.5, PRICE_PER_RISK * risk * needs_per_day)
+    desired = max(1 if open_day and risk == 0 else 2, round(need["value"] * share))
+    if credit_value * desired >= need["value"]:      # never pay more than the need is worth to me
+        desired = max(1, int(need["value"] / max(credit_value, 0.01)) - 1)
+    if value_left:                                   # keep enough for the needs that are still to come
+        desired = min(desired, max(1, status["balance"] * need["value"] // value_left))
+    return max(1, min(desired, available))
+
+
+def guard_bid(status, room, start, minutes, credits, placed):
+    """My own guardrail: a bid that the arena would reject is never sent (each one costs a point)."""
+    if not isinstance(credits, int) or credits < 1:
+        return False
+    if credits > status["balance"] - status["open_bids_credits"]:
+        return False
+    if not is_free(room, start, minutes):
+        return False
+    slot = (room["room_id"], to_minutes(start), to_minutes(start) + minutes)
+    if any(same_room_overlap(slot, other) for other in placed):
+        return False
+    return True
+
+
+def same_room_overlap(a, b):
+    return a[0] == b[0] and overlap(a[1], a[2], b[1], b[2]) > 0
+
+
+def overlap(a_start, a_end, b_start, b_end):
+    return max(0, min(a_end, b_end) - max(a_start, b_start))
+
+
+def to_minutes(hhmm):
+    return int(hhmm[:2]) * 60 + int(hhmm[3:5])
+
+
+def from_minutes(total):
+    return f"{total // 60:02d}:{total % 60:02d}"
+
+
+# ---------------------------------------------------------------- trading
 def evaluate_offers(game):
     status = game.my_status()
     market = game.see_market()
@@ -180,79 +356,6 @@ def daily_limit_ok(bookings):
             return False
 
     return True
-
-
-def choose_room(need, rooms):
-    """Choose the smallest suitable room with an available time."""
-    suitable = [
-        room for room in rooms
-        if fits(need, room)
-        and any(
-            is_free(room, start, need["minutes"])
-            for start in room["free_30min_starts"]
-        )
-    ]
-
-    if not suitable:
-        return None
-
-    return min(
-        suitable,
-        key=lambda room: (room["capacity"], room["room_id"])
-    )
-
-
-def choose_start(need, room, previous_starts=None):
-    """Avoid time slots occupied by followers."""
-    if previous_starts is None:
-        previous_starts = set()
-
-    available = []
-
-    for start in room["free_30min_starts"]:
-        if not is_free(room, start, need["minutes"]):
-            continue
-
-        start_minutes = int(start[:2]) * 60 + int(start[3:5])
-        end_minutes = start_minutes + need["minutes"]
-
-        overlaps = False
-
-        for previous in previous_starts:
-            previous_minutes = int(previous[:2]) * 60 + int(previous[3:5])
-            follower_end = previous_minutes + 180
-
-            if start_minutes < follower_end and end_minutes > previous_minutes:
-                overlaps = True
-                break
-
-        if not overlaps:
-            available.append(start)
-
-    if not available:
-        return None
-
-    available.sort()
-    return available[0]
-
-def choose_credits(need, status, rules=None):
-    """Adjust bids according to the value of leftover credits."""
-    available = status["balance"] - status["open_bids_credits"]
-
-    if available < 1:
-        return 0
-
-    credit_value = (rules or {}).get("leftover_credit_value", 0.25)
-
-    if credit_value >= 1:
-        desired = 1
-    elif credit_value >= 0.5:
-        desired = max(1, int(need["value"] * 0.25))
-    else:
-        desired = max(1, int(need["value"] * 0.5))
-
-    return min(desired, available)
-
 
 def fits(need, room):
     return (
